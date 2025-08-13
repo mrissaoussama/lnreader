@@ -20,6 +20,7 @@ import { NOVEL_STORAGE } from '@utils/Storages';
 import { downloadFile } from '@plugins/helpers/fetch';
 import { getPlugin } from '@plugins/pluginManager';
 import { db } from '@database/db';
+import { updateNovelHasMatch } from '@database/queries/LibraryQueries';
 import NativeFile from '@specs/NativeFile';
 
 export const insertNovelAndChapters = async (
@@ -61,7 +62,7 @@ export const insertNovelAndChapters = async (
         );
       } catch (e) {}
     }
-
+    await updateNovelHasMatch(novelId);
     if (sourceNovel.cover) {
       const novelDir = NOVEL_STORAGE + '/' + pluginId + '/' + novelId;
       NativeFile.mkdir(novelDir);
@@ -107,7 +108,12 @@ export const getNovelByPath = (
   if (!res) {
     return undefined;
   }
-  return res;
+  const altTitles =
+    db.getAllSync<{ title: string }>(
+      'SELECT title FROM AlternativeTitle WHERE novelId = ?',
+      [res.id],
+    ) || [];
+  return { ...res, alternativeTitles: altTitles.map(t => t.title) };
 };
 
 // if query is insert novel || add to library => add default category name for it
@@ -246,7 +252,7 @@ export const restoreLibrary = async (novel: NovelInfo) => {
 };
 
 export const updateNovelInfo = async (info: NovelInfo) => {
-  runAsync([
+  await runAsync([
     [
       'UPDATE Novel SET name = ?, cover = ?, path = ?, summary = ?, author = ?, artist = ?, genres = ?, status = ?, isLocal = ? WHERE id = ?',
       [
@@ -263,6 +269,7 @@ export const updateNovelInfo = async (info: NovelInfo) => {
       ],
     ],
   ]);
+  await updateNovelHasMatch(info.id);
 };
 
 export const pickCustomNovelCover = async (novel: NovelInfo) => {
@@ -435,6 +442,7 @@ export const updateAlternativeTitles = async (
       );
     }
   });
+  await updateNovelHasMatch(novelId);
 };
 
 export const addAlternativeTitle = async (
@@ -450,6 +458,7 @@ export const addAlternativeTitle = async (
         novelId,
         trimmedTitle,
       );
+      await updateNovelHasMatch(novelId);
     } catch (e) {
       // Silently ignore if title already exists or other constraint violations
     }
@@ -465,10 +474,12 @@ export const removeAlternativeTitle = async (
     novelId,
     title.trim(),
   );
+  await updateNovelHasMatch(novelId);
 };
 
 export const clearAlternativeTitles = async (
   novelId: number,
 ): Promise<void> => {
   await db.runAsync('DELETE FROM AlternativeTitle WHERE novelId = ?', novelId);
+  await updateNovelHasMatch(novelId);
 };

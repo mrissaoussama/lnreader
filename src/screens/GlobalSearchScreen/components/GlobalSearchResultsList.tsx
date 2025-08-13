@@ -14,6 +14,7 @@ import GlobalSearchSkeletonLoading from '@screens/browse/loadingAnimation/Global
 import { interpolateColor } from 'react-native-reanimated';
 import { useLibraryContext } from '@components/Context/LibraryContext';
 import NovelCover from '@components/NovelCover';
+import { useLibraryMatching } from '@hooks/useLibraryMatching';
 
 interface GlobalSearchResultsListProps {
   searchResults: GlobalSearchResult[];
@@ -47,6 +48,10 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
   const navigation = useNavigation<StackNavigationProp<any>>();
   const [inActivity, setInActivity] = useState<Record<string, boolean>>({});
   const { novelInLibrary, switchNovelToLibrary } = useLibraryContext();
+  const { matches: libraryMatches } = useLibraryMatching({
+    novels: item.novels,
+    pluginId: item.plugin.id,
+  });
 
   const errorColor = theme.isDark ? '#B3261E' : '#F2B8B5';
   const noResultsColor = interpolateColor(
@@ -127,6 +132,7 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
                     item={novelItem}
                     libraryStatus={inLibrary}
                     inActivity={inActivity[novelItem.path]}
+                    match={libraryMatches[novelItem.path]}
                     onPress={() =>
                       navigateToNovel({
                         ...novelItem,
@@ -170,6 +176,7 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
       item.plugin.lang,
       item.plugin.name,
       item.plugin.site,
+      libraryMatches,
       navigateToNovel,
       navigation,
       noResultsColor,

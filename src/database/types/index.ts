@@ -13,6 +13,7 @@ export interface NovelInfo {
   inLibrary: boolean;
   isLocal: boolean;
   totalPages: number;
+  alternativeTitles?: string[];
 }
 
 export interface DBNovelInfo extends NovelInfo {

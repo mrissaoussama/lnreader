@@ -1,6 +1,255 @@
 import { LibraryFilter } from '@screens/library/constants/constants';
 import { LibraryNovelInfo, NovelInfo, DBNovelInfo } from '../types';
-import { getAllSync } from '../utils/helpers';
+import {
+  getAllAsync,
+  getAllSync,
+  getFirstAsync,
+  runAsync,
+} from '../utils/helpers';
+import { MatchingRule } from '@utils/libraryMatching';
+
+// Normalize title for database comparison
+const normalizeForDb = (title: string): string => {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, '')
+    .trim();
+};
+
+/**
+ * Finds matching novels of the passed titles using the rule provided, can exclude by plugin and path.
+ * Handles both main titles and alternative titles with proper sanitization
+ */
+export const findLibraryMatchesAsync = async (
+  searchTitle: string,
+  searchTitleAlternatives: string[] = [],
+  rule: MatchingRule = 'normalized-contains',
+  excludePluginId?: string,
+  excludePath?: string,
+): Promise<
+  Array<{
+    id: number;
+    name: string;
+    author?: string;
+    pluginId: string;
+    path: string;
+    cover?: string;
+    status?: string;
+    chaptersDownloaded: number;
+    chaptersUnread: number;
+    totalChapters: number;
+    alternativeTitles?: string[];
+    matchType: 'title';
+  }>
+> => {
+  const allSearchTitles = [searchTitle, ...searchTitleAlternatives];
+  const preparedTitles = allSearchTitles.map(title => {
+    const lowerTitle = title.toLowerCase();
+    if (rule.includes('normalized')) {
+      return normalizeForDb(lowerTitle);
+    }
+    return lowerTitle;
+  });
+  if (preparedTitles.length === 0) {
+    return [];
+  }
+
+  const getDbColumnExpr = (col: string) => {
+    if (rule.includes('normalized')) {
+      return `REPLACE(REPLACE(LOWER(${col}), ' ', ''), '-', '')`;
+    }
+    return `LOWER(${col})`;
+  };
+
+  // Create LIKE conditions for each search title
+  const likeConditions = preparedTitles.map(() => {
+    const dbNameCol = getDbColumnExpr('n.name');
+    const dbAltTitleCol = getDbColumnExpr('at.title');
+
+    let mainTitleCondition: string;
+    let altTitleCondition: string;
+
+    switch (rule) {
+      case 'exact':
+      case 'normalized-exact':
+        mainTitleCondition = `${dbNameCol} = ?`;
+        altTitleCondition = `EXISTS (
+          SELECT 1 FROM AlternativeTitle at 
+          WHERE at.novelId = n.id AND ${dbAltTitleCol} = ?
+        )`;
+        break;
+      case 'contains':
+      case 'normalized-contains':
+        mainTitleCondition = `(${dbNameCol} LIKE '%' || ? || '%' OR ? LIKE '%' || ${dbNameCol} || '%')`;
+        altTitleCondition = `EXISTS (
+          SELECT 1 FROM AlternativeTitle at 
+          WHERE at.novelId = n.id AND (${dbAltTitleCol} LIKE '%' || ? || '%' OR ? LIKE '%' || ${dbAltTitleCol} || '%')
+        )`;
+        break;
+    }
+
+    return `(${mainTitleCondition} OR ${altTitleCondition})`;
+  });
+
+  const whereCondition = `(${likeConditions.join(' OR ')})`;
+
+  let query = `
+    SELECT DISTINCT n.id, n.name, n.author, n.pluginId, n.path, n.cover,n.status,
+           COALESCE(downloaded.count, 0) as chaptersDownloaded,
+           COALESCE(unread.count, 0) as chaptersUnread,
+           COALESCE(total.count, 0) as totalChapters
+    FROM Novel n
+    LEFT JOIN (
+      SELECT novelId, COUNT(*) as count 
+      FROM Chapter 
+      WHERE isDownloaded = 1 
+      GROUP BY novelId
+    ) downloaded ON n.id = downloaded.novelId
+    LEFT JOIN (
+      SELECT novelId, COUNT(*) as count 
+      FROM Chapter 
+      WHERE unread = 1 
+      GROUP BY novelId
+    ) unread ON n.id = unread.novelId
+    LEFT JOIN (
+      SELECT novelId, COUNT(*) as count 
+      FROM Chapter 
+      GROUP BY novelId
+    ) total ON n.id = total.novelId
+    WHERE n.inLibrary = 1 AND ${whereCondition}`;
+
+  // exclusion conditions
+  const args: string[] = [];
+
+  /*
+   parameters for LIKE conditions
+  For "contains" rules, the SQL checks containment in **both directions**:
+    Main title condition:
+    (dbNameCol LIKE '%' || ? || '%'        --> DB title contains search term
+      OR ? LIKE '%' || dbNameCol || '%')   --> Search term contains DB title
+   Alt title condition: same as above but for AlternativeTitle table.
+   Each condition has 2 placeholders, so:
+     - Main title check: push(title, title)
+    - Alt title check:  push(title, title)
+   Total: 4 pushes per search title when using "contains" rules.
+   For "exact" rules, only equality is checked (dbNameCol = ?), so each check
+ has only 1 placeholder → push(title) for main and push(title) for alt.
+ */
+  preparedTitles.forEach(title => {
+    if (rule.includes('contains')) {
+      args.push(title, title); // For main title (A like B or B like A)
+      args.push(title, title); // For alt title (A like B or B like A)
+    } else {
+      args.push(title); // For main title
+      args.push(title); // For alt title
+    }
+  });
+
+  if (excludePluginId && excludePath) {
+    query += ' AND NOT (n.pluginId = ? AND n.path = ?)';
+    args.push(excludePluginId, excludePath);
+  }
+
+  const results = await getAllAsync<{
+    id: number;
+    name: string;
+    author?: string;
+    pluginId: string;
+    path: string;
+    cover?: string;
+    chaptersDownloaded: number;
+    chaptersUnread: number;
+    totalChapters: number;
+  }>([query, args]);
+
+  if (results.length === 0) {
+    return [];
+  }
+  // Get alternative titles for matched novels
+  const altTitlesQuery = `SELECT novelId, title FROM AlternativeTitle WHERE novelId IN (${results
+    .map(() => '?')
+    .join(',')})`;
+  const altTitles = await getAllAsync<{ novelId: number; title: string }>([
+    altTitlesQuery,
+    results.map(n => n.id),
+  ]);
+
+  // Group alternative titles by novelId
+  const altTitlesMap = new Map<number, string[]>();
+  altTitles.forEach(({ novelId, title }) => {
+    if (!altTitlesMap.has(novelId)) {
+      altTitlesMap.set(novelId, []);
+    }
+    altTitlesMap.get(novelId)!.push(title);
+  });
+
+  // Add alternative titles and matchType to results
+  const resultsWithAltTitles = results.map(novel => ({
+    ...novel,
+    alternativeTitles: altTitlesMap.get(novel.id) || [],
+    matchType: 'title' as const,
+  }));
+
+  return resultsWithAltTitles;
+};
+
+/**
+ * check for any library match
+ */
+export const hasLibraryMatchAsync = async (
+  searchTitle: string,
+  searchTitleAlternatives: string[] = [],
+  rule: MatchingRule = 'normalized-contains',
+  excludePluginId?: string,
+  excludePath?: string,
+): Promise<boolean> => {
+  const results = await findLibraryMatchesAsync(
+    searchTitle,
+    searchTitleAlternatives,
+    rule,
+    excludePluginId,
+    excludePath,
+  );
+
+  return results.length > 0;
+};
+
+export const updateNovelHasMatch = async (novelId: number) => {
+  const novel = await getFirstAsync<NovelInfo>([
+    'SELECT * FROM Novel WHERE id = ?',
+    [novelId],
+  ]);
+  if (novel) {
+    const altTitles =
+      (
+        await getAllAsync<{ title: string }>([
+          'SELECT title FROM AlternativeTitle WHERE novelId = ?',
+          [novelId],
+        ])
+      )?.map(t => t.title) || [];
+    const hasMatch = await hasLibraryMatchAsync(
+      novel.name,
+      altTitles,
+      'normalized-contains',
+      novel.pluginId,
+      novel.path,
+    );
+    await runAsync([
+      [
+        'UPDATE Novel SET hasMatch = ? WHERE id = ?',
+        [hasMatch ? 1 : 0, novel.id],
+      ],
+    ]);
+  }
+};
+
+export const recalculateAllNovelHasMatch = async () => {
+  const novels = await getAllAsync<NovelInfo>(['SELECT * FROM Novel']);
+  for (const novel of novels) {
+    await updateNovelHasMatch(novel.id);
+  }
+};
+
 export const getLibraryNovelsFromDb = (
   sortOrder?: string,
   filter?: string,
