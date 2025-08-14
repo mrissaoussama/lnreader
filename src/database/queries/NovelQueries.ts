@@ -453,12 +453,20 @@ export const addAlternativeTitle = async (
 
   if (trimmedTitle && trimmedTitle.length > 0) {
     try {
-      await db.runAsync(
-        'INSERT OR IGNORE INTO AlternativeTitle (novelId, title) VALUES (?, ?)',
+      // Check if a case-insensitive match already exists
+      const existingTitle = await db.getFirstAsync<{ title: string }>(
+        'SELECT title FROM AlternativeTitle WHERE novelId = ? AND LOWER(title) = LOWER(?)',
         novelId,
         trimmedTitle,
       );
-      await updateNovelHasMatch(novelId);
+      if (!existingTitle) {
+        await db.runAsync(
+          'INSERT INTO AlternativeTitle (novelId, title) VALUES (?, ?)',
+          novelId,
+          trimmedTitle,
+        );
+        await updateNovelHasMatch(novelId);
+      }
     } catch (e) {
       // Silently ignore if title already exists or other constraint violations
     }
