@@ -1,9 +1,10 @@
 import { LibraryFilter } from '@screens/library/constants/constants';
-import { LibraryNovelInfo, NovelInfo, DBNovelInfo } from '../types';
+import { LibraryNovelInfo, NovelInfo } from '../types';
 import {
   getAllAsync,
   getAllSync,
   getFirstAsync,
+  getFirstSync,
   runAsync,
 } from '../utils/helpers';
 import { MatchingRule } from '@utils/libraryMatching';
@@ -255,12 +256,17 @@ export const getLibraryNovelsFromDb = (
   filter?: string,
   searchText?: string,
   downloadedOnlyMode?: boolean,
-): DBNovelInfo[] => {
+  limit?: number,
+  offset?: number,
+): NovelInfo[] => {
   let query = `SELECT n.*, 
                       CASE WHEN nt.novelId IS NOT NULL THEN 1 ELSE 0 END as hasNote
                FROM Novel n
                LEFT JOIN Note nt ON n.id = nt.novelId
+               LEFT JOIN AlternativeTitle alt ON n.id = alt.novelId
                WHERE n.inLibrary = 1`;
+
+  const params: (string | number)[] = [];
 
   if (filter) {
     query += ` AND ${filter} `;
@@ -269,12 +275,170 @@ export const getLibraryNovelsFromDb = (
     query += ' ' + LibraryFilter.DownloadedOnly;
   }
   if (searchText) {
-    query += ' AND name LIKE ? ';
+    query +=
+      ' AND (n.name LIKE ? OR alt.title LIKE ? OR n.author LIKE ? OR n.genres LIKE ? OR n.summary LIKE ? OR nt.content LIKE ? OR n.pluginId LIKE ?)';
+    params.push(
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+    );
   }
+  query += ' GROUP BY n.id';
+
   if (sortOrder) {
-    query += ` ORDER BY ${sortOrder} `;
+    if (searchText) {
+      query += ` ORDER BY 
+                   CASE 
+                     WHEN n.name LIKE ? THEN 1
+                     WHEN alt.title LIKE ? THEN 2
+                     WHEN n.author LIKE ? THEN 3  
+                     WHEN n.genres LIKE ? THEN 4
+                     WHEN n.summary LIKE ? THEN 5
+                     WHEN nt.content LIKE ? THEN 6
+                     WHEN n.pluginId LIKE ? THEN 7
+                     ELSE 8
+                   END,
+                   ${sortOrder} `;
+      params.push(
+        `%${searchText}%`,
+        `%${searchText}%`,
+        `%${searchText}%`,
+        `%${searchText}%`,
+        `%${searchText}%`,
+        `%${searchText}%`,
+        `%${searchText}%`,
+      );
+    } else {
+      query += ` ORDER BY ${sortOrder} `;
+    }
+  } else if (searchText) {
+    query += ` ORDER BY 
+                 CASE 
+                   WHEN n.name LIKE ? THEN 1
+                   WHEN alt.title LIKE ? THEN 2
+                   WHEN n.author LIKE ? THEN 3  
+                   WHEN n.genres LIKE ? THEN 4
+                   WHEN n.summary LIKE ? THEN 5
+                   WHEN nt.content LIKE ? THEN 6
+                   WHEN n.pluginId LIKE ? THEN 7
+                   ELSE 8
+                 END,
+                 n.name ASC `;
+    params.push(
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+    );
   }
-  return getAllSync<NovelInfo>([query, [searchText ?? '']]);
+
+  if (limit !== undefined) {
+    query += ' LIMIT ?';
+    params.push(limit);
+
+    if (offset !== undefined) {
+      query += ' OFFSET ?';
+      params.push(offset);
+    }
+  }
+
+  return getAllSync<NovelInfo>([query, params]);
+};
+
+export const getLibraryNovelsCount = (
+  filter?: string,
+  searchText?: string,
+  downloadedOnlyMode?: boolean,
+): number => {
+  let query = `SELECT COUNT(DISTINCT n.id) as count
+               FROM Novel n
+               LEFT JOIN Note nt ON n.id = nt.novelId
+               LEFT JOIN AlternativeTitle alt ON n.id = alt.novelId
+               WHERE n.inLibrary = 1`;
+
+  const params: (string | number)[] = [];
+
+  if (filter) {
+    query += ` AND ${filter} `;
+  }
+  if (downloadedOnlyMode) {
+    query += ' ' + LibraryFilter.DownloadedOnly;
+  }
+  if (searchText) {
+    query +=
+      ' AND (n.name LIKE ? OR alt.title LIKE ? OR n.author LIKE ? OR n.genres LIKE ? OR n.summary LIKE ? OR nt.content LIKE ? OR n.pluginId LIKE ?)';
+    params.push(
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+      `%${searchText}%`,
+    );
+  }
+
+  const result = getFirstSync<{ count: number }>([query, params]);
+  return result?.count || 0;
+};
+
+export const getCategoryNovelCounts = (
+  categoryNovelIds: number[][],
+  filter?: string,
+  searchText?: string,
+  downloadedOnlyMode?: boolean,
+): number[] => {
+  return categoryNovelIds.map(novelIds => {
+    if (novelIds.length === 0) return 0;
+
+    let query = `SELECT COUNT(DISTINCT n.id) as count
+                 FROM Novel n
+                 LEFT JOIN Note nt ON n.id = nt.novelId
+                 LEFT JOIN AlternativeTitle alt ON n.id = alt.novelId
+                 WHERE n.inLibrary = 1 AND n.id IN (${novelIds
+                   .map(() => '?')
+                   .join(',')})`;
+
+    const params: (string | number)[] = [...novelIds];
+    if (searchText?.trim()) {
+      query += ` AND (
+        n.name LIKE ? OR 
+        alt.title LIKE ? OR
+        n.author LIKE ? OR 
+        n.genres LIKE ? OR 
+        n.summary LIKE ? OR 
+        nt.content LIKE ? OR
+        n.pluginId LIKE ?
+      )`;
+      const searchParam = `%${searchText}%`;
+      params.push(
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+      );
+    }
+
+    if (filter) {
+      query += ` AND ${filter}`;
+    }
+    if (downloadedOnlyMode) {
+      query += ' ' + LibraryFilter.DownloadedOnly;
+    }
+
+    const result = getFirstSync<{ count: number }>([query, params]);
+    return result?.count || 0;
+  });
 };
 const getLibraryWithCategoryQuery = `SELECT n.*,
                                                   CASE WHEN nt.novelId IS NOT NULL THEN 1 ELSE 0 END as hasNote
