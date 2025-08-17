@@ -13,6 +13,7 @@ import { GlobalSearchResult } from '../hooks/useGlobalSearch';
 import GlobalSearchSkeletonLoading from '@screens/browse/loadingAnimation/GlobalSearchSkeletonLoading';
 import { interpolateColor } from 'react-native-reanimated';
 import { useLibraryContext } from '@components/Context/LibraryContext';
+import { useBrowseSettings } from '@hooks/persisted/useSettings';
 import NovelCover from '@components/NovelCover';
 import { useLibraryMatching } from '@hooks/useLibraryMatching';
 
@@ -48,6 +49,7 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
   const navigation = useNavigation<StackNavigationProp<any>>();
   const [inActivity, setInActivity] = useState<Record<string, boolean>>({});
   const { novelInLibrary, switchNovelToLibrary } = useLibraryContext();
+  const { hideInLibraryItems } = useBrowseSettings();
   const { matches: libraryMatches } = useLibraryMatching({
     novels: item.novels,
     pluginId: item.plugin.id,
@@ -113,7 +115,13 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
               horizontal
               contentContainerStyle={styles.novelsContainer}
               keyExtractor={novelItem => item.plugin.id + '_' + novelItem.path}
-              data={item.novels}
+              data={
+                hideInLibraryItems
+                  ? item.novels.filter(
+                      n => !novelInLibrary(item.plugin.id, n.path),
+                    )
+                  : item.novels
+              }
               extraData={inActivity.length}
               ListEmptyComponent={
                 <Text style={[styles.listEmpty, { color: noResultsColor }]}>
@@ -181,6 +189,7 @@ const GlobalSearchSourceResults: React.FC<{ item: GlobalSearchResult }> = ({
       navigation,
       noResultsColor,
       novelInLibrary,
+      hideInLibraryItems,
       switchNovelToLibrary,
       theme,
     ],
