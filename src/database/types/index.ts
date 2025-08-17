@@ -14,6 +14,7 @@ export interface NovelInfo {
   isLocal: boolean;
   totalPages: number;
   alternativeTitles?: string[];
+  hasMatch: boolean;
 }
 
 export interface DBNovelInfo extends NovelInfo {

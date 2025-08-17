@@ -105,6 +105,7 @@ const Novel = ({ route, navigation }: NovelScreenProps) => {
           novel.pluginId,
           novel.path,
           novel.alternativeTitles || [],
+          novel.id,
         );
         setLibraryMatches(matches);
       }

@@ -9,12 +9,8 @@ import {
 } from '../utils/helpers';
 import { MatchingRule } from '@utils/libraryMatching';
 
-// Normalize title for database comparison
 const normalizeForDb = (title: string): string => {
-  return title
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, '')
-    .trim();
+  return title.toLowerCase().replace(/[\s-]/g, '').trim();
 };
 
 /**
@@ -27,6 +23,7 @@ export const findLibraryMatchesAsync = async (
   rule: MatchingRule = 'normalized-contains',
   excludePluginId?: string,
   excludePath?: string,
+  excludeNovelId?: number,
 ): Promise<
   Array<{
     id: number;
@@ -43,14 +40,40 @@ export const findLibraryMatchesAsync = async (
     matchType: 'title';
   }>
 > => {
-  const allSearchTitles = [searchTitle, ...searchTitleAlternatives];
-  const preparedTitles = allSearchTitles.map(title => {
-    const lowerTitle = title.toLowerCase();
-    if (rule.includes('normalized')) {
-      return normalizeForDb(lowerTitle);
-    }
-    return lowerTitle;
-  });
+  // If no alternatives provided, try to enrich from DB for the current (excluded) novel
+  let enrichedAlts = searchTitleAlternatives || [];
+  if (
+    (!enrichedAlts || enrichedAlts.length === 0) &&
+    (excludeNovelId != null || (excludePluginId && excludePath))
+  ) {
+    try {
+      let novelIdToFetch = excludeNovelId;
+      if (novelIdToFetch == null && excludePluginId && excludePath) {
+        const row = await getFirstAsync<{ id: number }>([
+          'SELECT id FROM Novel WHERE pluginId = ? AND path = ?',
+          [excludePluginId, excludePath],
+        ]);
+        novelIdToFetch = row?.id;
+      }
+      if (novelIdToFetch != null) {
+        const rows = await getAllAsync<{ title: string }>([
+          'SELECT title FROM AlternativeTitle WHERE novelId = ?',
+          [novelIdToFetch],
+        ]);
+        enrichedAlts = rows?.map(r => r.title).filter(Boolean) || [];
+      }
+    } catch {}
+  }
+  const allSearchTitles = [searchTitle, ...enrichedAlts];
+  const preparedTitles = allSearchTitles
+    .map(title => {
+      const lowerTitle = (title ?? '').toLowerCase();
+      if (rule.includes('normalized')) {
+        return normalizeForDb(lowerTitle);
+      }
+      return lowerTitle.trim();
+    })
+    .filter(t => t.length > 0);
   if (preparedTitles.length === 0) {
     return [];
   }
@@ -61,44 +84,51 @@ export const findLibraryMatchesAsync = async (
     }
     return `LOWER(${col})`;
   };
-
-  // Create LIKE conditions for each search title
-  const likeConditions = preparedTitles.map(() => {
-    const dbNameCol = getDbColumnExpr('n.name');
-    const dbAltTitleCol = getDbColumnExpr('at.title');
-
-    let mainTitleCondition: string;
-    let altTitleCondition: string;
-
+  const dbNameCol = getDbColumnExpr('n.name');
+  const dbAltTitleCol = getDbColumnExpr('at.title');
+  const createConditions = (titlePlaceholder: string) => {
     switch (rule) {
       case 'exact':
       case 'normalized-exact':
-        mainTitleCondition = `${dbNameCol} = ?`;
-        altTitleCondition = `EXISTS (
-          SELECT 1 FROM AlternativeTitle at 
-          WHERE at.novelId = n.id AND ${dbAltTitleCol} = ?
-        )`;
-        break;
+        return {
+          main: `${dbNameCol} = ${titlePlaceholder}`,
+          alt: `EXISTS (SELECT 1 FROM AlternativeTitle at WHERE at.novelId = n.id AND ${dbAltTitleCol} = ${titlePlaceholder})`,
+        };
       case 'contains':
       case 'normalized-contains':
-        mainTitleCondition = `(${dbNameCol} LIKE '%' || ? || '%' OR ? LIKE '%' || ${dbNameCol} || '%')`;
-        altTitleCondition = `EXISTS (
-          SELECT 1 FROM AlternativeTitle at 
-          WHERE at.novelId = n.id AND (${dbAltTitleCol} LIKE '%' || ? || '%' OR ? LIKE '%' || ${dbAltTitleCol} || '%')
-        )`;
-        break;
+        return {
+          main: `(${dbNameCol} LIKE '%' || ${titlePlaceholder} || '%' OR ${titlePlaceholder} LIKE '%' || ${dbNameCol} || '%')`,
+          alt: `EXISTS (SELECT 1 FROM AlternativeTitle at WHERE at.novelId = n.id AND (${dbAltTitleCol} LIKE '%' || ${titlePlaceholder} || '%' OR ${titlePlaceholder} LIKE '%' || ${dbAltTitleCol} || '%'))`,
+        };
+      default:
+        return { main: '1=0', alt: '1=0' };
     }
+  };
 
-    return `(${mainTitleCondition} OR ${altTitleCondition})`;
-  });
+  const mainTitleConditions = preparedTitles
+    .map(() => createConditions('?').main)
+    .join(' OR ');
+  const altTitleConditions = preparedTitles
+    .map(() => createConditions('?').alt)
+    .join(' OR ');
+  const whereCondition = `((${mainTitleConditions}) OR (${altTitleConditions}))`;
 
-  const whereCondition = `(${likeConditions.join(' OR ')})`;
+  let where = `n.inLibrary = 1 AND ${whereCondition}`;
+  const hasExcludeId = excludeNovelId != null;
+  const hasExcludePair = !!(excludePluginId && excludePath);
+  if (hasExcludeId) {
+    where += ' AND n.id <> ?';
+  }
+  if (hasExcludePair) {
+    where += ' AND NOT (n.pluginId = ? AND n.path = ?)';
+  }
 
-  let query = `
-    SELECT DISTINCT n.id, n.name, n.author, n.pluginId, n.path, n.cover,n.status,
+  const query = `
+    SELECT n.id, n.name, n.author, n.pluginId, n.path, n.cover, n.status,
            COALESCE(downloaded.count, 0) as chaptersDownloaded,
            COALESCE(unread.count, 0) as chaptersUnread,
-           COALESCE(total.count, 0) as totalChapters
+           COALESCE(total.count, 0) as totalChapters,
+           GROUP_CONCAT(altAgg.title, '\u0001') AS altTitlesCsv
     FROM Novel n
     LEFT JOIN (
       SELECT novelId, COUNT(*) as count 
@@ -117,38 +147,28 @@ export const findLibraryMatchesAsync = async (
       FROM Chapter 
       GROUP BY novelId
     ) total ON n.id = total.novelId
-    WHERE n.inLibrary = 1 AND ${whereCondition}`;
+    LEFT JOIN AlternativeTitle altAgg ON altAgg.novelId = n.id
+    WHERE ${where}
+    GROUP BY n.id`;
 
-  // exclusion conditions
-  const args: string[] = [];
-
-  /*
-   parameters for LIKE conditions
-  For "contains" rules, the SQL checks containment in **both directions**:
-    Main title condition:
-    (dbNameCol LIKE '%' || ? || '%'        --> DB title contains search term
-      OR ? LIKE '%' || dbNameCol || '%')   --> Search term contains DB title
-   Alt title condition: same as above but for AlternativeTitle table.
-   Each condition has 2 placeholders, so:
-     - Main title check: push(title, title)
-    - Alt title check:  push(title, title)
-   Total: 4 pushes per search title when using "contains" rules.
-   For "exact" rules, only equality is checked (dbNameCol = ?), so each check
- has only 1 placeholder → push(title) for main and push(title) for alt.
- */
-  preparedTitles.forEach(title => {
-    if (rule.includes('contains')) {
-      args.push(title, title); // For main title (A like B or B like A)
-      args.push(title, title); // For alt title (A like B or B like A)
-    } else {
-      args.push(title); // For main title
-      args.push(title); // For alt title
-    }
-  });
-
-  if (excludePluginId && excludePath) {
-    query += ' AND NOT (n.pluginId = ? AND n.path = ?)';
-    args.push(excludePluginId, excludePath);
+  const args: (string | number)[] = [];
+  if (rule.includes('contains')) {
+    // For main title conditions (two placeholders per title because of bidirectional contains)
+    preparedTitles.forEach(title => (args.push as any)(title, title));
+    // For alt title conditions (two placeholders per title because of bidirectional contains)
+    preparedTitles.forEach(title => (args.push as any)(title, title));
+  } else {
+    // For main title conditions
+    args.push(...preparedTitles);
+    // For alt title conditions
+    args.push(...preparedTitles);
+  }
+  // then exclusion params in the same order we appended to WHERE
+  if (hasExcludeId) {
+    args.push(excludeNovelId as number);
+  }
+  if (hasExcludePair) {
+    args.push(excludePluginId as string, excludePath as string);
   }
 
   const results = await getAllAsync<{
@@ -161,37 +181,22 @@ export const findLibraryMatchesAsync = async (
     chaptersDownloaded: number;
     chaptersUnread: number;
     totalChapters: number;
+    altTitlesCsv?: string;
   }>([query, args]);
 
   if (results.length === 0) {
     return [];
   }
-  // Get alternative titles for matched novels
-  const altTitlesQuery = `SELECT novelId, title FROM AlternativeTitle WHERE novelId IN (${results
-    .map(() => '?')
-    .join(',')})`;
-  const altTitles = await getAllAsync<{ novelId: number; title: string }>([
-    altTitlesQuery,
-    results.map(n => n.id),
-  ]);
-
-  // Group alternative titles by novelId
-  const altTitlesMap = new Map<number, string[]>();
-  altTitles.forEach(({ novelId, title }) => {
-    if (!altTitlesMap.has(novelId)) {
-      altTitlesMap.set(novelId, []);
-    }
-    altTitlesMap.get(novelId)!.push(title);
+  // Add aggregated alternative titles and matchType to results
+  const sep = String.fromCharCode(1);
+  return results.map(novel => {
+    const alternativeTitles = novel.altTitlesCsv
+      ? String(novel.altTitlesCsv).split(sep).filter(Boolean)
+      : [];
+    const mapped: any = { ...novel };
+    delete mapped.altTitlesCsv;
+    return { ...mapped, alternativeTitles, matchType: 'title' as const };
   });
-
-  // Add alternative titles and matchType to results
-  const resultsWithAltTitles = results.map(novel => ({
-    ...novel,
-    alternativeTitles: altTitlesMap.get(novel.id) || [],
-    matchType: 'title' as const,
-  }));
-
-  return resultsWithAltTitles;
 };
 
 /**
@@ -203,16 +208,82 @@ export const hasLibraryMatchAsync = async (
   rule: MatchingRule = 'normalized-contains',
   excludePluginId?: string,
   excludePath?: string,
+  excludeNovelId?: number,
 ): Promise<boolean> => {
-  const results = await findLibraryMatchesAsync(
-    searchTitle,
-    searchTitleAlternatives,
-    rule,
-    excludePluginId,
-    excludePath,
-  );
+  // Enrich alternatives from DB if not provided to guarantee bidirectional behavior
+  let enrichedAlts = searchTitleAlternatives || [];
+  if (
+    (!enrichedAlts || enrichedAlts.length === 0) &&
+    (excludeNovelId != null || (excludePluginId && excludePath))
+  ) {
+    try {
+      let novelIdToFetch = excludeNovelId;
+      if (novelIdToFetch == null && excludePluginId && excludePath) {
+        const row = await getFirstAsync<{ id: number }>([
+          'SELECT id FROM Novel WHERE pluginId = ? AND path = ?',
+          [excludePluginId, excludePath],
+        ]);
+        novelIdToFetch = row?.id;
+      }
+      if (novelIdToFetch != null) {
+        const rows = await getAllAsync<{ title: string }>([
+          'SELECT title FROM AlternativeTitle WHERE novelId = ?',
+          [novelIdToFetch],
+        ]);
+        enrichedAlts = rows?.map(r => r.title).filter(Boolean) || [];
+      }
+    } catch {}
+  }
+  const all = [searchTitle, ...enrichedAlts]
+    .map(t => (t ?? '').toLowerCase())
+    .map(t =>
+      rule.includes('normalized') ? t.replace(/[\s-]/g, '') : t.trim(),
+    )
+    .filter(t => t.length > 0);
+  if (all.length === 0) {
+    return false;
+  }
 
-  return results.length > 0;
+  const col = (c: string) =>
+    rule.includes('normalized')
+      ? `REPLACE(REPLACE(LOWER(${c}), ' ', ''), '-', '')`
+      : `LOWER(${c})`;
+  const nameCol = col('n.name');
+  const altCol = col('at.title');
+  const conds = (ph: string) =>
+    rule.includes('contains')
+      ? {
+          main: `(${nameCol} LIKE '%' || ${ph} || '%' OR ${ph} LIKE '%' || ${nameCol} || '%')`,
+          alt: `EXISTS (SELECT 1 FROM AlternativeTitle at WHERE at.novelId = n.id AND (${altCol} LIKE '%' || ${ph} || '%' OR ${ph} LIKE '%' || ${altCol} || '%'))`,
+        }
+      : {
+          main: `${nameCol} = ${ph}`,
+          alt: `EXISTS (SELECT 1 FROM AlternativeTitle at WHERE at.novelId = n.id AND ${altCol} = ${ph})`,
+        };
+
+  const main = all.map(() => conds('?').main).join(' OR ');
+  const alt = all.map(() => conds('?').alt).join(' OR ');
+  let q = `SELECT 1 FROM Novel n WHERE n.inLibrary = 1 AND ((${main}) OR (${alt}))`;
+  const args: (string | number)[] = [];
+  if (rule.includes('contains')) {
+    // two placeholders per title for main (bidirectional), then two per title for alt
+    all.forEach(t => args.push(t, t));
+    all.forEach(t => args.push(t, t));
+  } else {
+    args.push(...all, ...all);
+  }
+  if (excludeNovelId != null) {
+    q += ' AND n.id <> ?';
+    args.push(excludeNovelId);
+  }
+  if (excludePluginId && excludePath) {
+    q += ' AND NOT (n.pluginId = ? AND n.path = ?)';
+    args.push(excludePluginId, excludePath);
+  }
+  q += ' LIMIT 1';
+  const row = await getFirstAsync<{ any: number }>([q, args]);
+  const has = !!row;
+  return has;
 };
 
 export const updateNovelHasMatch = async (novelId: number) => {
@@ -234,6 +305,7 @@ export const updateNovelHasMatch = async (novelId: number) => {
       'normalized-contains',
       novel.pluginId,
       novel.path,
+      novel.id,
     );
     await runAsync([
       [
@@ -258,15 +330,24 @@ export const getLibraryNovelsFromDb = (
   downloadedOnlyMode?: boolean,
   limit?: number,
   offset?: number,
+  categoryId?: number,
+  categoryNovelIds?: number[],
 ): NovelInfo[] => {
   let query = `SELECT n.*, 
                       CASE WHEN nt.novelId IS NOT NULL THEN 1 ELSE 0 END as hasNote
                FROM Novel n
                LEFT JOIN Note nt ON n.id = nt.novelId
-               LEFT JOIN AlternativeTitle alt ON n.id = alt.novelId
-               WHERE n.inLibrary = 1`;
+               LEFT JOIN AlternativeTitle alt ON n.id = alt.novelId`;
 
   const params: (string | number)[] = [];
+
+  if (categoryId != null) {
+    query +=
+      ' INNER JOIN NovelCategory nc ON n.id = nc.novelId AND nc.categoryId = ?';
+    params.push(categoryId);
+  }
+
+  query += ' WHERE n.inLibrary = 1';
 
   if (filter) {
     query += ` AND ${filter} `;
@@ -286,6 +367,11 @@ export const getLibraryNovelsFromDb = (
       `%${searchText}%`,
       `%${searchText}%`,
     );
+  }
+  if (categoryNovelIds && categoryNovelIds.length > 0) {
+    const placeholders = categoryNovelIds.map(() => '?').join(',');
+    query += ` AND n.id IN (${placeholders})`;
+    params.push(...categoryNovelIds);
   }
   query += ' GROUP BY n.id';
 

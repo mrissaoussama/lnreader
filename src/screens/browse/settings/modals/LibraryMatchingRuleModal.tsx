@@ -21,16 +21,20 @@ const LibraryMatchingRuleModal: React.FC<LibraryMatchingRuleModalProps> = ({
   const { novelMatching, setBrowseSettings } = useBrowseSettings();
 
   const handlePluginRuleChange = (rule: MatchingRule) => {
-    setBrowseSettings('novelMatching', {
-      ...novelMatching,
-      pluginRule: rule,
+    setBrowseSettings({
+      novelMatching: {
+        ...(novelMatching ?? {}),
+        pluginRule: rule,
+      },
     });
   };
 
   const handleLibraryRuleChange = (rule: MatchingRule) => {
-    setBrowseSettings('novelMatching', {
-      ...novelMatching,
-      libraryRule: rule,
+    setBrowseSettings({
+      novelMatching: {
+        ...(novelMatching ?? {}),
+        libraryRule: rule,
+      },
     });
   };
 

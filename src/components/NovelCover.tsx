@@ -402,10 +402,7 @@ interface LibraryMatchBadgeProps {
   matchType: 'title';
 }
 
-const LibraryMatchBadge: React.FC<LibraryMatchBadgeProps> = ({
-  theme,
-  matchType,
-}) => {
+const LibraryMatchBadge: React.FC<LibraryMatchBadgeProps> = ({ theme }) => {
   const badgeStyle = {
     backgroundColor: theme.primary,
     paddingVertical: 2,
@@ -420,7 +417,7 @@ const LibraryMatchBadge: React.FC<LibraryMatchBadgeProps> = ({
     <View style={styles.libraryMatchBadge}>
       <Text style={badgeStyle}>
         {/* in case image matching is added in the future */}
-        {matchType === 'title' ? 'T' : ''}
+        {/*matchType === 'title' ? 'T' : ''*/} 'T'
       </Text>
     </View>
   );

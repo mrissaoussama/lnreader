@@ -59,6 +59,7 @@ export const findLibraryMatches = async (
   excludePluginId?: string,
   excludePath?: string,
   searchTitleAlternatives: string[] = [],
+  excludeNovelId?: number,
 ): Promise<LibraryMatch[]> => {
   if (!isLibraryMatchingEnabled()) {
     return [];
@@ -69,6 +70,7 @@ export const findLibraryMatches = async (
     rule,
     excludePluginId,
     excludePath,
+    excludeNovelId,
   );
 };
 
@@ -78,6 +80,7 @@ export const hasLibraryMatch = async (
   excludePluginId?: string,
   excludePath?: string,
   searchTitleAlternatives: string[] = [],
+  excludeNovelId?: number,
 ): Promise<MatchType | false> => {
   if (!isLibraryMatchingEnabled()) {
     return false;
@@ -86,7 +89,7 @@ export const hasLibraryMatch = async (
   if (excludePath && excludePluginId) {
     const novel = getNovelByPath(excludePath, excludePluginId);
     if (novel?.hasMatch) {
-      return 'title';
+      return novel.hasMatch;
     }
   }
   const hasMatch = await hasLibraryMatchAsync(
@@ -95,6 +98,7 @@ export const hasLibraryMatch = async (
     rule,
     excludePluginId,
     excludePath,
+    excludeNovelId,
   );
   return hasMatch ? 'title' : false;
 };
