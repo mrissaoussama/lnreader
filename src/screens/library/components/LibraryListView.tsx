@@ -65,7 +65,9 @@ export const LibraryView: React.FC<Props> = ({
           downloadedOnlyMode,
           PAGE_SIZE,
           offset,
-        ).filter(novel => categoryNovelIds.includes(novel.id));
+          undefined,
+          categoryNovelIds,
+        );
 
         if (reset) {
           setNovels(searchResults);
@@ -82,7 +84,9 @@ export const LibraryView: React.FC<Props> = ({
           downloadedOnlyMode,
           PAGE_SIZE,
           offset,
-        ).filter(novel => categoryNovelIds.includes(novel.id));
+          undefined,
+          categoryNovelIds,
+        );
 
         if (reset) {
           setNovels(categoryNovels);
@@ -110,20 +114,19 @@ export const LibraryView: React.FC<Props> = ({
   }, [hasMoreData, loadNovels, novels]);
 
   useEffect(() => {
+    setNovels([]);
+    setHasMoreData(true);
     if (isFocused) {
-      setNovels([]);
+      loadNovels(true);
+    }
+  }, [searchText, categoryId, sortOrder, filter, downloadedOnlyMode]);
+
+  useEffect(() => {
+    if (isFocused && novels.length === 0) {
       setHasMoreData(true);
       loadNovels(true);
     }
-  }, [
-    searchText,
-    categoryId,
-    sortOrder,
-    filter,
-    downloadedOnlyMode,
-    isFocused,
-    loadNovels,
-  ]);
+  }, [isFocused]);
 
   const memoizedNovels = useMemo(() => novels, [novels]);
   const { matches: libraryMatches } = useLibraryMatching({
